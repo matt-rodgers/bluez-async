@@ -268,7 +268,18 @@ impl From<WriteOptions> for PropMap {
 /// from different places. It is the main entry point to the library.
 #[derive(Clone)]
 pub struct BluetoothSession {
+    connection: Arc<CancellableSyncConnection>,
+}
+
+struct CancellableSyncConnection {
     connection: Arc<SyncConnection>,
+    _cancel_guard: tokio::sync::oneshot::Sender<()>,
+}
+
+impl CancellableSyncConnection {
+    fn inner(&self) -> Arc<SyncConnection> {
+        self.connection.clone()
+    }
 }
 
 impl Debug for BluetoothSession {
@@ -287,16 +298,32 @@ impl BluetoothSession {
     -> Result<(impl Future<Output = Result<(), SpawnError>>, Self), BluetoothError> {
         // Connect to the D-Bus system bus (this is blocking, unfortunately).
         let (dbus_resource, connection) = dbus_tokio::connection::new_system_sync()?;
+        let (cancel_guard, cancel_rx) = tokio::sync::oneshot::channel();
         // Configure the connection to send signal messages to all matching `MsgMatch`es, as we may
         // have streams with overlapping match rules.
         connection.set_signal_match_mode(true);
         // The resource is a task that should be spawned onto a tokio compatible
         // reactor ASAP. If the resource ever finishes, you lost connection to D-Bus.
         let dbus_handle = tokio::spawn(async {
-            let err = dbus_resource.await;
-            Err(SpawnError::DbusConnectionLost(err))
+            tokio::select! {
+                err = dbus_resource => {
+                    Err(SpawnError::DbusConnectionLost(err))
+                }
+                _ = cancel_rx => {
+                    // Sender has been sent to or dropped - cancel the task to clean up dbus socket
+                    Ok(())
+                }
+            }
         });
-        Ok((dbus_handle.map(|res| res?), BluetoothSession { connection }))
+        Ok((
+            dbus_handle.map(|res| res?),
+            BluetoothSession {
+                connection: Arc::new(CancellableSyncConnection {
+                    connection,
+                    _cancel_guard: cancel_guard,
+                }),
+            },
+        ))
     }
 
     /// Powers the given adapter on or off.
@@ -409,7 +436,7 @@ impl BluetoothSession {
             "org.bluez",
             "/",
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         );
         // TODO: See whether there is a way to do this with introspection instead, rather than
         // getting lots of objects we don't care about.
@@ -429,7 +456,7 @@ impl BluetoothSession {
             "org.bluez",
             "/",
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         );
         let tree = bluez_root.get_managed_objects().await?;
 
@@ -642,7 +669,7 @@ impl BluetoothSession {
             "org.bluez",
             id.object_path.to_owned(),
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         )
     }
 
@@ -656,7 +683,7 @@ impl BluetoothSession {
             "org.bluez",
             id.object_path.to_owned(),
             timeout,
-            self.connection.clone(),
+            self.connection.inner(),
         )
     }
 
@@ -668,7 +695,7 @@ impl BluetoothSession {
             "org.bluez",
             id.object_path.to_owned(),
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         )
     }
 
@@ -680,7 +707,7 @@ impl BluetoothSession {
             "org.bluez",
             id.object_path.to_owned(),
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         )
     }
 
@@ -692,7 +719,7 @@ impl BluetoothSession {
             "org.bluez",
             id.object_path.to_owned(),
             DBUS_METHOD_CALL_TIMEOUT,
-            self.connection.clone(),
+            self.connection.inner(),
         )
     }
 
@@ -915,8 +942,8 @@ impl BluetoothSession {
     ) -> Result<impl Stream<Item = BluetoothEvent> + use<P>, BluetoothError> {
         let mut message_streams = vec![];
         for match_rule in BluetoothEvent::match_rules(object.cloned(), device_discovery) {
-            let msg_match = self.connection.add_match(match_rule).await?;
-            message_streams.push(MessageStream::new(msg_match, self.connection.clone()));
+            let msg_match = self.connection.connection.add_match(match_rule).await?;
+            message_streams.push(MessageStream::new(msg_match, self.connection.inner()));
         }
         Ok(select_all(message_streams)
             .flat_map(|message| stream::iter(BluetoothEvent::message_to_events(message))))
